@@ -25,24 +25,25 @@ const log = (msg, type = 'info') => console.log(`[${new Date().toISOString()}] [
 const app = express();
 const PORT = process.env.PORT || 5000;
 app.set('trust proxy', 1);
-
-// ------------------------------------------------------------------
-// CORS
-// Browsers reject "Access-Control-Allow-Origin: *" together with
-// "credentials: true". Reflect the configured origin instead.
-// ------------------------------------------------------------------
-const ALLOWED_ORIGIN = (process.env.FRONTEND_URL || '').replace(/\/$/, '');
-app.use(cors({
-  origin: ALLOWED_ORIGIN
-    ? (origin, cb) => cb(null, !origin || origin === ALLOWED_ORIGIN)
-    : true,
-  credentials: true,
-}));
+app.use(cors({ origin: process.env.FRONTEND_URL || '*', credentials: true }));
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
 const limiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 300, standardHeaders: true, legacyHeaders: false });
 app.use('/api/', limiter);
+
+// ------------------------------------------------------------------
+// STARTUP ENVIRONMENT CHECKS
+// ------------------------------------------------------------------
+if (!process.env.JWT_SECRET) {
+  log('JWT_SECRET is NOT set. Falling back to an insecure built-in default: anyone who can read the source could forge verification, 2FA and delete-account tokens. Set JWT_SECRET to a long random string NOW.', 'warn');
+}
+if (!process.env.SUPABASE_SERVICE_KEY) {
+  log('SUPABASE_SERVICE_KEY is NOT set. The server cannot manage users, sessions or data without the Supabase service-role key.', 'warn');
+}
+if (!process.env.SUPABASE_ANON_KEY) {
+  log('SUPABASE_ANON_KEY is NOT set. Password checks and Google sign-in exchange need it.', 'warn');
+}
 
 // MUST USE SERVICE ROLE KEY TO BYPASS SUPABASE EMAILS
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY, {
@@ -50,39 +51,27 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SER
 });
 const storageBucket = process.env.SUPABASE_STORAGE_BUCKET || 'uploads';
 
-// ------------------------------------------------------------------
-// ANON PROBE CLIENT  (password verification only)
-// The service-role client above must NEVER be used to check a password:
-// signInWithPassword() attaches that user's session to the shared client,
-// so every later admin call would silently run under RLS instead of the
-// service role. Each password check therefore gets a throwaway client.
-// ------------------------------------------------------------------
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
-
-function createProbeClient() {
-  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
-    throw new Error('SUPABASE_URL / SUPABASE_ANON_KEY missing: cannot verify passwords');
-  }
-  return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+// IMPORTANT: never call signInWithPassword / exchangeCodeForSession on the service-role client above.
+// supabase-js keeps the resulting user session in memory and then sends THAT user's JWT (not the
+// service key) on every later database call, which breaks RLS-bypass and can burn the user's refresh
+// token. All credential checks go through a throwaway anon "probe" client instead.
+function makeProbeClient(codeVerifier = null) {
+  const store = {};
+  if (codeVerifier) store['probe-auth-code-verifier'] = String(codeVerifier);
+  return createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANON_KEY, {
+    auth: {
+      persistSession: true, autoRefreshToken: false, detectSessionInUrl: false,
+      flowType: 'pkce', storageKey: 'probe-auth',
+      storage: {
+        getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+        setItem: (k, v) => { store[k] = v; },
+        removeItem: (k) => { delete store[k]; },
+      },
+    },
   });
 }
 
-async function checkPassword(email, password) {
-  const probe = createProbeClient();
-  const { error } = await probe.auth.signInWithPassword({ email, password });
-  if (!error) { try { await probe.auth.signOut({ scope: 'local' }); } catch (_) {} }
-  return error ? { valid: false, message: error.message } : { valid: true };
-}
-
-async function signInForSession(email, password) {
-  const probe = createProbeClient();
-  const { data, error } = await probe.auth.signInWithPassword({ email, password });
-  if (error) return { error };
-  if (!data?.session) return { error: new Error('Supabase returned no session') };
-  return { data };
-}
+const GOOGLE_OAUTH_ENABLED = !!(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
 
 const JWT_SECRET = process.env.JWT_SECRET || 'agrideepai-set-JWT_SECRET-in-env';
 const signPending = (payload, ttl = 900) => jwt.sign(payload, JWT_SECRET, { expiresIn: ttl });
@@ -746,70 +735,80 @@ Greetings, small talk, "how are you", "what's up", "who are you", "who made you"
 ## STYLE
 Warm, professional, concise. Markdown when it helps. Include short disclaimers for chemicals and animal health.`;
 
+const MAX_ATTACH_FILES = 4;
+const MAX_ATTACH_TOTAL_BYTES = 2 * 1024 * 1024; // 2 MB combined
+const ALLOWED_ATTACH_EXT = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'pdf', 'txt', 'doc', 'docx'];
 const storage = multer.memoryStorage();
 const upload = multer({
-  storage, limits: { fileSize: 10 * 1024 * 1024 },
+  storage, limits: { fileSize: MAX_ATTACH_TOTAL_BYTES, files: MAX_ATTACH_FILES },
   fileFilter: (req, file, cb) => {
     const allowed = ['image/jpeg','image/png','image/gif','image/webp','application/pdf','text/plain','application/msword','application/vnd.openxmlformats-officedocument.wordprocessingml.document'];
-    if (allowed.includes(file.mimetype)) cb(null, true);
+    const ext = (file.originalname || '').split('.').pop().toLowerCase();
+    if (allowed.includes(file.mimetype) && ALLOWED_ATTACH_EXT.includes(ext)) cb(null, true);
     else cb(new Error('Unsupported file type'), false);
   }
 });
+// Wraps multer so every refusal is a clean JSON 400 the frontend can show.
+function uploadAttachments(req, res, next) {
+  upload.array('file', MAX_ATTACH_FILES)(req, res, (err) => {
+    if (err) {
+      let msg = err.message || 'Upload failed';
+      if (err.code === 'LIMIT_FILE_SIZE') msg = 'Attachments can total at most 2 MB.';
+      else if (err.code === 'LIMIT_UNEXPECTED_FILE' || err.code === 'LIMIT_FILE_COUNT') msg = `You can attach at most ${MAX_ATTACH_FILES} files.`;
+      else if (err.message === 'Unsupported file type') msg = 'Unsupported file type. Allowed: images, PDF, TXT, DOC, DOCX.';
+      return res.status(400).json({ error: msg });
+    }
+    const total = (req.files || []).reduce((n, f) => n + (f.size || 0), 0);
+    if (total > MAX_ATTACH_TOTAL_BYTES) return res.status(400).json({ error: 'Attachments can total at most 2 MB.' });
+    next();
+  });
+}
 
 // ==================================================================
-// AUTHENTICATION MIDDLEWARE (WITH SESSION TIMEOUT)
+// AUTHENTICATION MIDDLEWARE (UPDATED WITH SESSION TIMEOUT)
 // ==================================================================
 async function authenticate(req, res, next) {
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Unauthorized', code: 'INVALID_TOKEN' });
-  }
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: 'Unauthorized' });
   const token = authHeader.split(' ')[1];
-
-  const { data: { user }, error } = await supabase.auth.getUser(token);
-  if (error || !user) {
-    return res.status(401).json({ error: 'Invalid or expired token', code: 'INVALID_TOKEN' });
+  
+  let user = null;
+  try {
+    const { data: gu, error } = await supabase.auth.getUser(token);
+    if (!error && gu?.user) user = gu.user;
+  } catch (e) {
+    log(`Auth getUser error: ${e.message}`, 'warn');
+    return res.status(503).json({ error: 'Authentication service temporarily unavailable. Please retry.' });
   }
-
-  // Check Custom Session Timeout.
-  // NOTE: a missing audit row must never lock someone out of their own account.
+  if (!user) return res.status(401).json({ error: 'Invalid or expired token' });
+  
+  // Check Custom Session Timeout
   try {
     const clientId = getClientId(req);
     const ip = getRequestIp(req);
     const ua = getRequestUa(req);
-
+    
+    // Find session record
     let query = supabase.from('sessions').select('*').eq('user_id', user.id);
     if (clientId) {
-      query = query.eq('client_id', clientId);
+       query = query.eq('client_id', clientId);
     } else {
-      query = query.eq('ip', ip).eq('user_agent', ua);
+       query = query.eq('ip', ip).eq('user_agent', ua);
     }
-
-    const { data: sessions, error: sessionErr } = await query.limit(1);
-    if (sessionErr) log(`[AUTH] session lookup failed: ${sessionErr.message}`, 'warn');
-
+    
+    const { data: sessions, error: sessErr } = await query.limit(1);
+    if (sessErr) throw sessErr;
     if (sessions && sessions.length > 0) {
       const lastActive = new Date(sessions[0].last_active).getTime();
-      if (Number.isFinite(lastActive) && Date.now() - lastActive > SESSION_MAX_AGE_MS) {
+      if (Date.now() - lastActive > SESSION_MAX_AGE_MS) {
+        // Session expired due to inactivity
         await supabase.from('sessions').delete().eq('id', sessions[0].id);
-        return res.status(401).json({
-          error: 'Session expired due to inactivity. Please log in again.',
-          code: 'SESSION_EXPIRED',
-        });
+        return res.status(401).json({ error: 'Session expired due to inactivity. Please log in again.' });
       }
-      await supabase.from('sessions')
-        .update({ last_active: new Date().toISOString() })
-        .eq('id', sessions[0].id);
-    } else if (!sessionErr) {
-      // No audit row yet (legacy account, or tracking failed earlier).
-      // Create it instead of rejecting the request.
-      const { error: insErr } = await supabase.from('sessions').insert({
-        user_id: user.id,
-        device: ua.substring(0, 120),
-        ip, user_agent: ua,
-        client_id: clientId || null,
-      });
-      if (insErr) log(`[AUTH] session bootstrap failed: ${insErr.message}`, 'warn');
+      // Touch session to update last_active
+      await supabase.from('sessions').update({ last_active: new Date().toISOString() }).eq('id', sessions[0].id);
+    } else {
+       return res.status(401).json({ error: 'Session record missing. Please log in again.' });
     }
   } catch (e) {
     log(`Auth timeout check error: ${e.message}`, 'warn');
@@ -826,6 +825,65 @@ const getClientId = (req) => {
 };
 const getRequestIp = (req) => req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket.remoteAddress || 'Unknown';
 const getRequestUa = (req) => req.headers['user-agent'] || 'Unknown';
+
+function escapeHtml(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// true when the account has an email/password login; false for Google-only accounts.
+// (app_metadata.has_password is set by change-password when a Google-only user sets a FIRST password.)
+function userHasPasswordIdentity(user) {
+  if (!user) return false;
+  if (Array.isArray(user.identities)) {
+    if (user.identities.some(i => i && i.provider === 'email')) return true;
+  } else {
+    const am = user.app_metadata || {};
+    if (am.provider === 'email' || (Array.isArray(am.providers) && am.providers.includes('email'))) return true;
+  }
+  return (user.app_metadata || {}).has_password === true;
+}
+
+// Make sure a profiles row exists so account pages (name, 2FA flags) have data.
+async function ensureProfileRow(user) {
+  try {
+    const { data: row, error } = await supabase.from('profiles').select('id').eq('id', user.id).maybeSingle();
+    if (error) throw error;
+    if (row) return true;
+    const meta = user.user_metadata || {};
+    const fullName = meta.full_name || meta.name || (user.email ? user.email.split('@')[0] : null);
+    const { error: insErr } = await supabase.from('profiles').insert({ id: user.id, full_name: fullName });
+    if (insErr) throw insErr;
+    return true;
+  } catch (e) { log(`ensureProfileRow failed: ${e.message}`, 'warn'); return false; }
+}
+
+// Revoke every OTHER session of the current user. The device making the request stays signed in.
+// Each step is isolated: a failure is logged and never fails the caller.
+async function revokeOtherSessions(req) {
+  const userId = req.user.id;
+  try {
+    const clientId = getClientId(req);
+    const ip = getRequestIp(req);
+    const ua = getRequestUa(req);
+    const { data: rows, error } = await supabase.from('sessions').select('id, client_id, ip, user_agent').eq('user_id', userId);
+    if (error) throw error;
+    const list = rows || [];
+    const mine = clientId ? list.find(s => s.client_id === clientId) : list.find(s => s.ip === ip && s.user_agent === ua);
+    if (!mine) {
+      log(`revokeOtherSessions: current session row not found for ${userId}; skipping row deletion to keep this device signed in`, 'warn');
+    } else {
+      const ids = list.filter(s => s.id !== mine.id).map(s => s.id);
+      if (ids.length > 0) {
+        const { error: delErr } = await supabase.from('sessions').delete().in('id', ids).eq('user_id', userId);
+        if (delErr) throw delErr;
+      }
+    }
+  } catch (e) { log(`revokeOtherSessions: deleting session rows failed: ${e.message}`, 'warn'); }
+  try {
+    const { error } = await supabase.auth.admin.signOut(req.token, 'others');
+    if (error) throw error;
+  } catch (e) { log(`revokeOtherSessions: supabase signOut(others) failed: ${e.message}`, 'warn'); }
+}
 
 // ==================================================================
 // GREETING DETECTION
@@ -1172,9 +1230,9 @@ async function sendLoginNotification(email, ip, device, time) {
       <h1>New sign-in to your AgriDeepAI account</h1>
       <p>We noticed a new sign-in to your account. If this was you, you can safely ignore this email.</p>
       <div class="info">
-        <p><strong>Time:</strong> ${time}</p>
-        <p><strong>IP address:</strong> ${ip}</p>
-        <p><strong>Device:</strong> ${device}</p>
+        <p><strong>Time:</strong> ${escapeHtml(time)}</p>
+        <p><strong>IP address:</strong> ${escapeHtml(ip)}</p>
+        <p><strong>Device:</strong> ${escapeHtml(device)}</p>
       </div>
       <p>If this wasn't you, please change your password immediately and review your active sessions.</p>
       <div class="footer">&copy; 2026 AgriDeepAI. All rights reserved.</div>
@@ -1184,57 +1242,8 @@ async function sendLoginNotification(email, ip, device, time) {
   } catch (err) { log(`Login notification error: ${err.message}`, 'error'); }
 }
 
-// ==================================================================
-// GOOGLE SIGN-IN + SESSION REVOCATION HELPERS
-// ==================================================================
-const GOOGLE_OAUTH_ENABLED = !!(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
-
-// A Google-created account has no 'email' provider identity, so it has no
-// password to confirm. Used to let those users set an initial password.
-async function userHasPasswordIdentity(user) {
+async function trackSession(userId, email, req) {
   try {
-    if (Array.isArray(user?.identities) && user.identities.length > 0) {
-      return user.identities.some(i => (i.provider || i.provider_id) === 'email');
-    }
-    return true; // unknown shape: assume a password exists, the safe default
-  } catch (e) {
-    return true;
-  }
-}
-
-// Ends every session except the one making this request, and prunes the
-// matching audit rows. Requires the caller's JWT.
-async function revokeOtherSessions(req) {
-  try {
-    const ua = getRequestUa(req);
-    const ip = getRequestIp(req);
-    const clientId = getClientId(req);
-
-    const { data: rows, error: readErr } = await supabase
-      .from('sessions').select('*').eq('user_id', req.user.id);
-    if (readErr) log(`[REVOKE] session read failed: ${readErr.message}`, 'warn');
-
-    const list = rows || [];
-    const mine = clientId
-      ? list.filter(s => s.client_id === clientId)
-      : list.filter(s => s.ip === ip && s.user_agent === ua);
-    const keepId = mine[0]?.id;
-    const idsToDelete = list.filter(s => s.id !== keepId).map(s => s.id);
-    if (idsToDelete.length > 0) {
-      await supabase.from('sessions').delete().in('id', idsToDelete);
-    }
-
-    // Revokes the refresh tokens of every other session in Supabase Auth.
-    const { error } = await supabase.auth.admin.signOut(req.token, 'others');
-    if (error) log(`[REVOKE] admin signOut(others) failed: ${error.message}`, 'warn');
-    return { revoked: idsToDelete.length };
-  } catch (e) {
-    log(`[REVOKE] ${e.message}`, 'error');
-    return { revoked: 0, error: e.message };
-  }
-}
-
-async function trackSession(userId, email, req) {  try {
     const ua = getRequestUa(req);
     const ip = getRequestIp(req);
     const clientId = getClientId(req);
@@ -1261,7 +1270,7 @@ async function trackSession(userId, email, req) {  try {
       });
       if (insErr) log(`trackSession insert error: ${insErr.message}`, 'error');
       if (hasAnyPrevious && email) {
-        sendLoginNotification(email, ip, ua.substring(0, 120), new Date().toLocaleString())
+        sendLoginNotification(email, ip, ua.substring(0, 120), new Date().toUTCString())
           .catch(e => log(`Login notification failed: ${e.message}`, 'warn'));
       }
     }
@@ -1269,7 +1278,7 @@ async function trackSession(userId, email, req) {  try {
 }
 
 // ==================================================================
-// AUTH ROUTES
+// AUTH ROUTES (CORRECTED FOR STRICT SEPARATION OF SIGNUP AND LOGIN)
 // ==================================================================
 app.post('/api/auth/signup', async (req, res) => {
   try {
@@ -1297,7 +1306,7 @@ app.post('/api/auth/confirm-signup', async (req, res) => {
     if (!p || p.type !== 'signup') return res.status(400).json({ error: 'Pending session expired. Please sign up again.' });
     if (p.code !== code) return res.status(400).json({ error: 'Invalid or expired code.' });
     const { email, password, fullName } = p;
-
+    
     // USING ADMIN API TO BYPASS SUPABASE EMAILS COMPLETELY
     const { data, error } = await supabase.auth.admin.createUser({
       email: email,
@@ -1305,22 +1314,22 @@ app.post('/api/auth/confirm-signup', async (req, res) => {
       email_confirm: true, // Pre-confirmed!
       user_metadata: { full_name: fullName }
     });
-
+    
     if (error) throw error;
     if (!data.user) throw new Error('User creation failed');
-
+    
     // Create profile record
     await supabase.from('profiles').insert({ id: data.user.id, full_name: fullName });
-
+    
     // DO NOT LOG IN. Just return success and tell frontend to redirect to login.
     log(`[CONFIRM-SIGNUP] Account created for ${email}, but user not logged in yet.`, 'info');
-    res.status(201).json({
-      message: 'Account created successfully. Please sign in.',
-      requiresLogin: true
+    res.status(201).json({ 
+      message: 'Account created successfully. Please sign in.', 
+      requiresLogin: true 
     });
-  } catch (err) {
+  } catch (err) { 
     log(`[CONFIRM-SIGNUP] Error: ${err.message}`, 'error');
-    res.status(400).json({ error: err.message });
+    res.status(400).json({ error: err.message }); 
   }
 });
 
@@ -1346,15 +1355,15 @@ app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, password } = req.body;
     if (!email || !password) return res.status(400).json({ error: 'Email and password required' });
-
-    // Password verified on a throwaway anon client, never on the shared
-    // service-role client (see createProbeClient above).
-    const { data, error } = await signInForSession(email, password);
+    
+    // We still use signInWithPassword to verify the password, but we do NOT send a session to frontend yet.
+    const probe = makeProbeClient();
+    const { data, error } = await probe.auth.signInWithPassword({ email, password });
     if (error) throw error;
-
+    
     const { data: profile } = await supabase.from('profiles').select('two_factor_enabled').eq('id', data.user.id).single();
     const code = Math.floor(100000 + Math.random() * 900000).toString();
-
+    
     // Store session tokens in JWT so we don't have to query DB again during verify
     const pendingToken = signPending({
       type: 'login', email, code,
@@ -1366,7 +1375,7 @@ app.post('/api/auth/login', async (req, res) => {
       userLastSignInAt: data.user.last_sign_in_at || null,
       two_factor_enabled: !!profile?.two_factor_enabled,
     });
-
+    
     await sendVerificationEmailWithRetry(email, code, 'login', 'Use the code below to complete your sign-in.');
     res.json({ requiresCode: true, email, pendingToken, message: 'Verification code sent to your email.' });
   } catch (err) {
@@ -1398,9 +1407,9 @@ app.post('/api/auth/verify-login', async (req, res) => {
     const p = verifyPending(pendingToken);
     if (!p || p.type !== 'login') return res.status(400).json({ error: 'Pending session expired. Please sign in again.' });
     if (p.code !== code) return res.status(400).json({ error: 'Invalid or expired code.' });
-
+    
     const user = { id: p.userId, email: p.userEmail || p.email, created_at: p.userCreatedAt, last_sign_in_at: p.userLastSignInAt };
-
+    
     if (p.two_factor_enabled) {
       const twoFactorToken = signPending({
         type: '2fa', email: p.email,
@@ -1408,7 +1417,7 @@ app.post('/api/auth/verify-login', async (req, res) => {
       });
       return res.json({ requires2fa: true, twoFactorToken, message: 'Email verified. Now enter your 2FA code.' });
     }
-
+    
     await trackSession(user.id, user.email, req);
     res.json({ user, session: { access_token: p.access_token, refresh_token: p.refresh_token }, message: 'Login successful' });
   } catch (err) { res.status(500).json({ error: 'Verification failed.' }); }
@@ -1428,9 +1437,60 @@ app.post('/api/auth/2fa/validate-login', async (req, res) => {
   } catch (err) { res.status(500).json({ error: 'Failed to validate 2FA' }); }
 });
 
-// ==================================================================
-// PASSWORD RESET (forgot password)
-// ==================================================================
+app.post('/api/auth/google/exchange', async (req, res) => {
+  try {
+    if (!GOOGLE_OAUTH_ENABLED) return res.status(400).json({ error: 'Google sign-in is not enabled.' });
+    const { code, codeVerifier, twoFactorToken, twoFactorCode } = req.body || {};
+
+    // ---- Round 2: the user is entering their 2FA code ----
+    if (twoFactorToken) {
+      const p = verifyPending(twoFactorToken);
+      if (!p || p.type !== 'google-2fa') return res.status(400).json({ error: 'Pending session expired. Please sign in again.' });
+      if (!twoFactorCode) return res.status(400).json({ error: 'Enter your 6-digit code.' });
+      const { data: profile } = await supabase.from('profiles').select('two_factor_secret').eq('id', p.userId).single();
+      if (!profile?.two_factor_secret) return res.status(400).json({ error: '2FA not set up' });
+      const verified = speakeasy.totp.verify({ secret: profile.two_factor_secret, encoding: 'base32', token: String(twoFactorCode).trim(), window: 1 });
+      if (!verified) return res.status(400).json({ error: 'Invalid 2FA code' });
+      await trackSession(p.userId, p.email, req);
+      return res.json({ user: p.user, session: { access_token: p.access_token, refresh_token: p.refresh_token }, message: 'Login successful' });
+    }
+
+    // ---- Round 1: exchange the PKCE code server-side (no session is handed out before the 2FA check) ----
+    if (!code || !codeVerifier) return res.status(400).json({ error: 'Missing Google sign-in data. Please try again.' });
+    const probe = makeProbeClient(codeVerifier);
+    const { data: ex, error: exErr } = await probe.auth.exchangeCodeForSession(String(code));
+    if (exErr || !ex?.session || !ex?.user) {
+      log(`[GOOGLE] exchange failed: ${exErr?.message || 'no session returned'}`, 'warn');
+      return res.status(400).json({ error: 'Google sign-in failed or expired. Please try again.' });
+    }
+    const gUser = ex.user;
+    const gSession = ex.session;
+
+    await ensureProfileRow(gUser);
+    const { data: profile, error: profErr } = await supabase.from('profiles').select('two_factor_enabled').eq('id', gUser.id).maybeSingle();
+    if (profErr) {
+      log(`[GOOGLE] profile lookup failed: ${profErr.message}`, 'error');
+      return res.status(500).json({ error: 'Could not verify your account security settings. Please try again.' });
+    }
+
+    const user = { id: gUser.id, email: gUser.email, created_at: gUser.created_at, last_sign_in_at: gUser.last_sign_in_at || null };
+
+    if (profile?.two_factor_enabled) {
+      const pendingToken = signPending({
+        type: 'google-2fa', userId: gUser.id, email: gUser.email, user,
+        access_token: gSession.access_token, refresh_token: gSession.refresh_token,
+      }, 600);
+      return res.json({ requires2fa: true, twoFactorToken: pendingToken, message: 'Enter your 2FA code to finish signing in.' });
+    }
+
+    await trackSession(gUser.id, gUser.email, req);
+    res.json({ user, session: { access_token: gSession.access_token, refresh_token: gSession.refresh_token }, message: 'Login successful' });
+  } catch (err) {
+    log(`[GOOGLE] Error: ${err.message}`, 'error');
+    res.status(500).json({ error: 'Google sign-in failed. Please try again.' });
+  }
+});
+
 app.post('/api/auth/forgot-password-request', async (req, res) => {
   try {
     const { email } = req.body;
@@ -1486,12 +1546,10 @@ app.post('/api/auth/reset-password', async (req, res) => {
       return res.status(400).json({ error: 'Please verify your code first.' });
     if (!newPassword || newPassword.length < 8 || !/[a-zA-Z]/.test(newPassword) || !/\d/.test(newPassword))
       return res.status(400).json({ error: 'Password must be at least 8 characters with letters and numbers' });
-
-    // Checked on a throwaway anon client: signInWithPassword on the shared
-    // service-role client would poison every later admin call.
-    const same = await checkPassword(g.email, newPassword);
-    if (same.valid) return res.status(400).json({ error: 'New password must be different from your current password' });
-
+    try {
+      const { error: signInErr } = await makeProbeClient().auth.signInWithPassword({ email: g.email, password: newPassword });
+      if (!signInErr) return res.status(400).json({ error: 'New password must be different from your current password' });
+    } catch (checkErr) { log(`[FORGOT-PW-RESET] check error: ${checkErr.message}`, 'warn'); }
     const { error } = await supabase.auth.admin.updateUserById(g.userId, { password: newPassword });
     if (error) throw error;
     res.json({ message: 'Password reset successfully. You can now sign in.' });
@@ -1501,9 +1559,6 @@ app.post('/api/auth/reset-password', async (req, res) => {
   }
 });
 
-// ==================================================================
-// AUTHENTICATED ACCOUNT ACTIONS
-// ==================================================================
 app.post('/api/auth/send-verification-code', authenticate, async (req, res) => {
   try {
     const { action, newEmail } = req.body;
@@ -1563,16 +1618,12 @@ app.post('/api/auth/verify-current-password', authenticate, async (req, res) => 
   try {
     const { password } = req.body;
     if (!password) return res.status(400).json({ error: 'Password required' });
-    const result = await checkPassword(req.user.email, password);
-    // 400, never 401: a wrong password is a failed attempt, not a dead session.
-    if (!result.valid) {
-      return res.status(400).json({ error: 'Current password is incorrect', code: 'WRONG_PASSWORD' });
-    }
+    if (!userHasPasswordIdentity(req.user)) return res.status(400).json({ error: 'This account has no password yet. Use Set Password instead.' });
+    // 400 (not 401): a wrong password is not a dead session, and the frontend signs out on 401.
+    const { error } = await makeProbeClient().auth.signInWithPassword({ email: req.user.email, password });
+    if (error) return res.status(400).json({ error: 'Current password is incorrect' });
     res.json({ valid: true });
-  } catch (err) {
-    log(`[VERIFY-PW] ${err.message}`, 'error');
-    res.status(500).json({ error: 'Could not verify password. Please try again.' });
-  }
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.post('/api/auth/change-password', authenticate, async (req, res) => {
@@ -1580,38 +1631,28 @@ app.post('/api/auth/change-password', authenticate, async (req, res) => {
     const { currentPassword, newPassword, grantedToken } = req.body;
     const g = verifyPending(grantedToken);
     if (!g || g.type !== 'granted' || g.action !== 'change-password' || g.userId !== req.user.id)
-      return res.status(400).json({ error: 'Please verify your code first.', code: 'VERIFY_FIRST' });
-
-    if (!currentPassword || !newPassword)
-      return res.status(400).json({ error: 'Current and new password are required' });
-    if (newPassword.length < 8 || !/[a-zA-Z]/.test(newPassword) || !/\d/.test(newPassword))
-      return res.status(400).json({ error: 'Password must be at least 8 characters with letters and numbers' });
-    if (newPassword === currentPassword)
-      return res.status(400).json({ error: 'New password must be different from current password' });
-
-    // Accounts created through Google have no password identity yet, so there
-    // is nothing to confirm. For those, this call sets the first password.
-    const hasPassword = await userHasPasswordIdentity(req.user);
-    if (hasPassword) {
-      const check = await checkPassword(req.user.email, currentPassword);
-      if (!check.valid)
-        return res.status(400).json({ error: 'Current password is incorrect', code: 'WRONG_PASSWORD' });
+      return res.status(400).json({ error: 'Please verify your code first.' });
+    const hadPassword = userHasPasswordIdentity(req.user);
+    if (hadPassword) {
+      if (!currentPassword) return res.status(400).json({ error: 'Current password is required' });
+      const { error: si } = await makeProbeClient().auth.signInWithPassword({ email: req.user.email, password: currentPassword });
+      if (si) return res.status(400).json({ error: 'Current password is incorrect' });
     }
+    if (typeof newPassword !== 'string' || newPassword.length < 8 || !/[a-zA-Z]/.test(newPassword) || !/\d/.test(newPassword))
+      return res.status(400).json({ error: 'Password must be at least 8 characters with letters and numbers' });
+    if (hadPassword && newPassword === currentPassword) return res.status(400).json({ error: 'New password must be different from current password' });
 
-    // Service role has no signed-in user, so updateUser() is a no-op here.
-    // admin.updateUserById() is the call that actually changes the password.
-    const { error } = await supabase.auth.admin.updateUserById(req.user.id, { password: newPassword });
-    if (error) throw error;
+    const attrs = { password: newPassword };
+    if (!hadPassword) attrs.app_metadata = { ...(req.user.app_metadata || {}), has_password: true };
+    // Admin update: the service client has no user session, so auth.updateUser() fails with "Auth session missing".
+    const { error: upErr } = await supabase.auth.admin.updateUserById(req.user.id, attrs);
+    if (upErr) throw upErr;
 
-    // Changing a password must evict every other device. Their refresh tokens
-    // are revoked by Supabase; this device stays signed in.
     await revokeOtherSessions(req);
-
-    log(`[CHANGE-PW] password updated for ${req.user.id}, other sessions revoked`, 'info');
     res.json({ message: 'Password changed successfully. Other devices have been signed out.' });
   } catch (err) {
-    log(`[CHANGE-PW] ${err.message}`, 'error');
-    res.status(500).json({ error: err.message || 'Failed to change password' });
+    log(`[CHANGE-PASSWORD] ❌ Error: ${err.message}`, 'error');
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -1635,60 +1676,69 @@ app.post('/api/auth/change-email', authenticate, async (req, res) => {
   }
 });
 
-// ==================================================================
-// DELETE ACCOUNT
-// Exposed as both DELETE and POST: proxies (nginx, Cloudflare) routinely
-// strip request bodies from DELETE, which is why the button did nothing.
-// ==================================================================
-async function handleDeleteAccount(req, res) {
+// POST (not DELETE): many proxies strip request bodies from DELETE, which would drop the grantedToken.
+app.post('/api/auth/delete-account', authenticate, async (req, res) => {
   try {
-    const grantedToken = req.body?.grantedToken || req.query.grantedToken;
+    const { grantedToken } = req.body || {};
     const g = verifyPending(grantedToken);
     if (!g || g.type !== 'granted' || g.action !== 'delete-account' || g.userId !== req.user.id)
-      return res.status(400).json({ error: 'Please verify your code first.', code: 'VERIFY_FIRST' });
+      return res.status(400).json({ error: 'Please verify your code first.' });
 
-    const userId = req.user.id;
+    const uid = req.user.id;
+    const chunk = (arr, n = 100) => { const out = []; for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n)); return out; };
+    const failures = [];
+    const step = async (name, fn) => {
+      try { const r = await fn(); if (r && r.error) throw r.error; }
+      catch (e) { failures.push(name); log(`[DELETE-ACCOUNT] ${name} failed: ${e.message}`, 'error'); }
+    };
 
-    // Dependent rows first — otherwise foreign keys block the user delete.
-    const { data: convs } = await supabase.from('conversations').select('id').eq('user_id', userId);
+    // 1) conversations -> shared links + messages first (foreign keys), then the conversations
+    const { data: convs, error: convErr } = await supabase.from('conversations').select('id').eq('user_id', uid);
+    if (convErr) throw convErr;
     const convIds = (convs || []).map(c => c.id);
-    if (convIds.length) {
-      await supabase.from('shared_links').delete().in('conversation_id', convIds);
-      await supabase.from('messages').delete().in('conversation_id', convIds);
+    for (const ids of chunk(convIds)) {
+      await step('shared_links', () => supabase.from('shared_links').delete().in('conversation_id', ids));
+      await step('messages', () => supabase.from('messages').delete().in('conversation_id', ids));
     }
-    await supabase.from('conversations').delete().eq('user_id', userId);
-    await supabase.from('files').delete().eq('user_id', userId);
-    await supabase.from('sessions').delete().eq('user_id', userId);
-    await supabase.from('profiles').delete().eq('id', userId);
+    await step('conversations', () => supabase.from('conversations').delete().eq('user_id', uid));
 
-    // Storage cleanup is best-effort; never block the account delete on it.
+    // 2) uploaded files: storage objects (best effort) + rows
     try {
-      const { data: objects } = await supabase.storage.from(storageBucket).list(userId, { limit: 1000 });
-      if (objects && objects.length) {
-        await supabase.storage.from(storageBucket).remove(objects.map(o => `${userId}/${o.name}`));
+      const { data: fileRows } = await supabase.from('files').select('storage_path').eq('user_id', uid);
+      const paths = new Set((fileRows || []).map(f => f.storage_path).filter(Boolean));
+      try {
+        const { data: listed } = await supabase.storage.from(storageBucket).list(uid, { limit: 1000 });
+        (listed || []).forEach(o => { if (o && o.name) paths.add(`${uid}/${o.name}`); });
+      } catch (e) { log(`[DELETE-ACCOUNT] storage list warning: ${e.message}`, 'warn'); }
+      for (const part of chunk([...paths], 100)) {
+        const { error: rmErr } = await supabase.storage.from(storageBucket).remove(part);
+        if (rmErr) log(`[DELETE-ACCOUNT] storage remove warning: ${rmErr.message}`, 'warn');
       }
-    } catch (e) {
-      log(`[DELETE-ACCOUNT] storage cleanup skipped: ${e.message}`, 'warn');
+    } catch (e) { log(`[DELETE-ACCOUNT] storage cleanup warning: ${e.message}`, 'warn'); }
+    await step('files', () => supabase.from('files').delete().eq('user_id', uid));
+
+    // 3) sessions + profile
+    await step('sessions', () => supabase.from('sessions').delete().eq('user_id', uid));
+    await step('profiles', () => supabase.from('profiles').delete().eq('id', uid));
+
+    if (failures.length) {
+      return res.status(500).json({ error: 'We could not remove all of your data, so your account was NOT deleted. Please try again.' });
     }
 
-    const { error } = await supabase.auth.admin.deleteUser(userId);
-    if (error) throw error;
-
-    log(`[DELETE-ACCOUNT] removed ${userId}`, 'info');
+    // 4) finally the auth user itself
+    const { error: delErr } = await supabase.auth.admin.deleteUser(uid);
+    if (delErr) throw delErr;
+    log(`[DELETE-ACCOUNT] Account ${uid} deleted`, 'info');
     res.json({ message: 'Account deleted successfully' });
   } catch (err) {
-    log(`[DELETE-ACCOUNT] ${err.message}`, 'error');
-    res.status(500).json({ error: err.message || 'Failed to delete account' });
+    log(`[DELETE-ACCOUNT] ❌ Error: ${err.message}`, 'error');
+    res.status(500).json({ error: err.message });
   }
-}
-app.delete('/api/auth/delete-account', authenticate, handleDeleteAccount);
-app.post('/api/auth/delete-account', authenticate, handleDeleteAccount);
+});
 
-// ==================================================================
-// 2FA
-// ==================================================================
 app.post('/api/auth/2fa/enable', authenticate, async (req, res) => {
   try {
+    await ensureProfileRow(req.user);
     const { data: profile } = await supabase.from('profiles').select('two_factor_enabled').eq('id', req.user.id).single();
     if (profile?.two_factor_enabled) return res.status(400).json({ error: '2FA already enabled' });
     const secret = speakeasy.generateSecret({ length: 20, name: 'AgriDeepAI' });
@@ -1710,29 +1760,13 @@ app.post('/api/auth/2fa/verify', authenticate, async (req, res) => {
   } catch (err) { res.status(500).json({ error: 'Failed to verify 2FA' }); }
 });
 
-// Disabling 2FA now requires the account password. Previously any device
-// with an open tab could turn it off with a single unauthenticated POST.
 app.post('/api/auth/2fa/disable', authenticate, async (req, res) => {
   try {
-    const { password } = req.body;
-    if (!password) return res.status(400).json({ error: 'Password required to disable 2FA' });
-    const check = await checkPassword(req.user.email, password);
-    if (!check.valid)
-      return res.status(400).json({ error: 'Password is incorrect', code: 'WRONG_PASSWORD' });
-
-    const { error } = await supabase.from('profiles')
-      .update({ two_factor_enabled: false, two_factor_secret: null }).eq('id', req.user.id);
-    if (error) throw error;
+    await supabase.from('profiles').update({ two_factor_enabled: false, two_factor_secret: null }).eq('id', req.user.id);
     res.json({ message: '2FA disabled successfully' });
-  } catch (err) {
-    log(`[2FA-DISABLE] ${err.message}`, 'error');
-    res.status(500).json({ error: 'Failed to disable 2FA' });
-  }
+  } catch (err) { res.status(500).json({ error: 'Failed to disable 2FA' }); }
 });
 
-// ==================================================================
-// SESSIONS
-// ==================================================================
 app.get('/api/auth/sessions', authenticate, async (req, res) => {
   try {
     const ua = getRequestUa(req);
@@ -1805,99 +1839,8 @@ app.delete('/api/auth/sessions/:id', authenticate, async (req, res) => {
 app.get('/api/auth/me', authenticate, async (req, res) => {
   try {
     const { data: profile } = await supabase.from('profiles').select('*').eq('id', req.user.id).single();
-    const hasPassword = await userHasPasswordIdentity(req.user);
-    res.json({ user: req.user, profile, hasPassword });
+    res.json({ user: req.user, profile, hasPassword: userHasPasswordIdentity(req.user) });
   } catch (err) { res.status(500).json({ error: err.message }); }
-});
-
-// ==================================================================
-// GOOGLE SIGN-IN
-// The browser runs the OAuth consent flow with Supabase's PKCE helper, which
-// posts the code back here. Exchanging it server-side keeps the user's
-// password out of the browser flow and lets 2FA be enforced before a session
-// is handed over.
-// ==================================================================
-app.post('/api/auth/google/exchange', async (req, res) => {
-  try {
-    if (!GOOGLE_OAUTH_ENABLED) {
-      return res.status(400).json({ error: 'Google sign-in is not configured on this server.' });
-    }
-    const { code, codeVerifier, twoFactorToken, twoFactorCode } = req.body || {};
-    if (!code || !codeVerifier) {
-      return res.status(400).json({ error: 'Google sign-in could not be completed. Please try again.' });
-    }
-
-    // Step 2 (only when the account has 2FA on): check the TOTP code that the
-    // client sent after the first round trip.
-    if (twoFactorToken) {
-      const p = verifyPending(twoFactorToken);
-      if (!p || p.type !== 'google-2fa') {
-        return res.status(400).json({ error: 'Your sign-in expired. Please try again.' });
-      }
-      const { data: profile } = await supabase
-        .from('profiles').select('two_factor_secret').eq('id', p.userId).single();
-      if (!profile?.two_factor_secret) return res.status(400).json({ error: '2FA not set up' });
-      const ok = speakeasy.totp.verify({
-        secret: profile.two_factor_secret, encoding: 'base32',
-        token: String(twoFactorCode || ''), window: 1,
-      });
-      if (!ok) return res.status(400).json({ error: 'Invalid 2FA code', code: 'WRONG_2FA' });
-      await trackSession(p.userId, p.email, req);
-      log(`[GOOGLE] 2FA passed for ${p.email}`, 'info');
-      return res.json({
-        user: p.user,
-        session: { access_token: p.access_token, refresh_token: p.refresh_token },
-        message: 'Login successful',
-      });
-    }
-
-    const probe = createProbeClient();
-    const { data, error } = await probe.auth.exchangeCodeForSession({ code, codeVerifier });
-    if (error) throw error;
-    if (!data?.session || !data?.user) throw new Error('Google returned no session');
-
-    const user = data.user;
-
-    // Make sure a profile row exists for OAuth-created accounts, otherwise the
-    // account pages would have nothing to read.
-    const { data: existingProfile } = await supabase
-      .from('profiles').select('id, two_factor_enabled').eq('id', user.id).maybeSingle();
-    if (!existingProfile) {
-      const fullName = user.user_metadata?.full_name || user.user_metadata?.name || '';
-      const { error: pErr } = await supabase.from('profiles').insert({ id: user.id, full_name: fullName });
-      if (pErr) log(`[GOOGLE] profile insert failed: ${pErr.message}`, 'warn');
-    }
-
-    if (existingProfile?.two_factor_enabled) {
-      // Do not hand over the session until the second factor is checked.
-      const token = signPending({
-        type: 'google-2fa',
-        userId: user.id,
-        email: user.email,
-        user: { id: user.id, email: user.email, created_at: user.created_at, last_sign_in_at: user.last_sign_in_at },
-        access_token: data.session.access_token,
-        refresh_token: data.session.refresh_token,
-      }, 600);
-      return res.json({ requires2fa: true, twoFactorToken: token, message: 'Enter your 2FA code.' });
-    }
-
-    await trackSession(user.id, user.email, req);
-    log(`[GOOGLE] sign-in succeeded for ${user.email}`, 'info');
-    return res.json({
-      user: {
-        id: user.id, email: user.email,
-        created_at: user.created_at, last_sign_in_at: user.last_sign_in_at,
-        user_metadata: user.user_metadata,
-      },
-      session: { access_token: data.session.access_token, refresh_token: data.session.refresh_token },
-      message: 'Login successful',
-    });
-  } catch (err) {
-    log(`[GOOGLE] exchange failed: ${err.message}`, 'error');
-    return res.status(400).json({
-      error: 'Google sign-in failed. Please try again, or use your email and password.',
-    });
-  }
 });
 
 app.get('/api/config', (req, res) => res.json({
@@ -2018,7 +1961,7 @@ app.post('/api/chat/generate-image', async (req, res) => {
 });
 
 // ==================================================================
-// CHAT HELPERS
+// CHAT
 // ==================================================================
 function buildChatMessages(messages, systemPrompt = SYSTEM_PROMPT, excludeId = null) {
   const history = messages
@@ -2060,9 +2003,6 @@ app.post('/api/chat/title', async (req, res) => {
   }
 });
 
-// ==================================================================
-// GUEST CHAT
-// ==================================================================
 app.post('/api/chat/guest', async (req, res) => {
   try {
     const { messages, image } = req.body;
@@ -2113,9 +2053,6 @@ app.post('/api/chat/guest', async (req, res) => {
   }
 });
 
-// ==================================================================
-// CONVERSATIONS
-// ==================================================================
 app.get('/api/chat/conversations', authenticate, async (req, res) => {
   try {
     const { data, error } = await supabase.from('conversations').select('*').eq('user_id', req.user.id).order('updated_at', { ascending: false });
@@ -2157,10 +2094,7 @@ app.get('/api/chat/conversations/:id/messages', authenticate, async (req, res) =
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ==================================================================
-// SEND MESSAGE (authenticated)
-// ==================================================================
-app.post('/api/chat/conversations/:id/messages', authenticate, upload.array('file', 5), async (req, res) => {
+app.post('/api/chat/conversations/:id/messages', authenticate, uploadAttachments, async (req, res) => {
   try {
     const conversationId = req.params.id;
     const { message } = req.body;
@@ -2287,9 +2221,6 @@ app.post('/api/chat/conversations/:id/messages', authenticate, upload.array('fil
   }
 });
 
-// ==================================================================
-// REGENERATE / EDIT / SYNC
-// ==================================================================
 app.post('/api/chat/conversations/:id/regenerate', authenticate, async (req, res) => {
   try {
     const conversationId = req.params.id;
@@ -2385,9 +2316,6 @@ app.post('/api/chat/messages/:id/sync-versions', authenticate, async (req, res) 
   }
 });
 
-// ==================================================================
-// SHARING
-// ==================================================================
 app.post('/api/chat/share/:id', authenticate, async (req, res) => {
   try {
     const { id } = req.params;
@@ -2455,4 +2383,5 @@ app.listen(PORT, () => {
   log(`OCR: ${OCR_SPACE_API_KEY ? 'enabled' : 'disabled'} | Tavily: ${TAVILY_API_KEY ? 'enabled' : 'disabled'}`, 'info');
   log(`JWT_SECRET: ${process.env.JWT_SECRET ? 'set' : 'DEFAULT — set JWT_SECRET in env!'}`, process.env.JWT_SECRET ? 'info' : 'warn');
   log(`Session Timeout: ${SESSION_MAX_AGE_DAYS} days`, 'info');
+  log(`Google sign-in: ${GOOGLE_OAUTH_ENABLED ? 'enabled' : 'disabled (set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET)'}`, 'info');
 });
