@@ -2128,12 +2128,12 @@ async function openAccountModal() {
             <button id="emailResendBtn" class="link-btn" type="button">Resend code</button>
           </div>
           <hr />
-          <label ${hasPassword ? '' : 'style="display:none;"'}>Current Password</label>
-          <div id="curPwWrap" ${hasPassword ? '' : 'style="display:none;"'}></div>
+          <label>Current Password</label>
+          <div id="curPwWrap"></div>
           <label>New Password</label>
           <div id="newPwWrap"></div>
           <div id="pwLiveStatus" style="font-size:.8rem;margin-top:.3rem;min-height:1.2em;"></div>
-          <button class="btn-primary" id="changePwBtn">${hasPassword ? 'Change Password' : 'Set Password'}</button>
+          <button class="btn-primary" id="changePwBtn">Change Password</button>
           <div id="pwVerify" style="display:none;margin-top:.5rem;">
             <label>Verification code</label>
             <input type="text" id="pwCode" inputmode="numeric" maxlength="6" />
@@ -2271,9 +2271,9 @@ async function openAccountModal() {
 
       let pwPendingToken = null;
       document.getElementById('changePwBtn').onclick = async () => {
-        const cur = hasPassword ? document.getElementById('curPw').value : '';
+        const cur = document.getElementById('curPw').value;
         const np = document.getElementById('newPw').value;
-        if ((hasPassword && !cur) || !np) { showToast(hasPassword ? 'Fill both fields' : 'Enter a new password', true); return; }
+        if ((hasPassword && !cur) || !np) { showToast('Fill both fields', true); return; }
         if (!pwIsStrong(np)) { showToast('New password must be 8+ chars with letters and numbers', true); return; }
         if (np === cur) { showToast('New password must be different from current password', true); return; }
         if (hasPassword) try {
@@ -2306,9 +2306,8 @@ async function openAccountModal() {
             try {
               const vr = await apiFetch('/api/auth/verify-code', { method: 'POST', body: JSON.stringify({ pendingToken: pwPendingToken, code, action: 'change-password' }) });
               const vd = await vr.json();
-              const cpRes = await apiFetch('/api/auth/change-password', { method: 'POST', body: JSON.stringify({ currentPassword: cur, newPassword: np, grantedToken: vd.grantedToken }) });
-              const cpData = await cpRes.json().catch(() => ({}));
-              showToast(cpData.message || 'Password changed.'); close();
+              await apiFetch('/api/auth/change-password', { method: 'POST', body: JSON.stringify({ currentPassword: cur, newPassword: np, grantedToken: vd.grantedToken }) });
+              showToast('Password changed.'); close();
             } catch (e) { showToast(e.message, true); }
           };
         } catch (e) { showToast(e.message, true); }
