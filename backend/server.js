@@ -949,7 +949,7 @@ function buildGreetingReply(userText) {
   if (isKinyarwanda) return `Muraho! Ni meza, urakoze kubaza. Ni **AgriDeepAI** — ni gute nashobora kugufasha ku bijyanye n'ubuhinzi cyangwa ubworozi uyu munsi?`;
   if (isFrench) return `Bonjour ! Je vais très bien, merci de demander. Je suis **AgriDeepAI** — comment puis-je vous aider aujourd'hui avec l'agriculture ou l'élevage ?`;
   if (isSwahili) return `Habari! Nzuri, asante kwa kuuliza. Mimi ni **AgriDeepAI** — ninaweza kukusaidia vipi leo kuhusu kilimo au ufugaji?`;
-  if (isSpanish) return `¡Hola! Estoy bien, gracias por preguntar. Soy **AgriDeepAI** — ¿en qué puedo ayudarte hoy con agricultura o ganadería?`;
+  if (isSpanish) return `¡Hola! Estoy bien, gracias por preguntar. Soy **AgriDeepAI** — ¿en qué puedo ayudarte hoy con agricultura y ganadería?`;
   if (isThankYou) return `You're very welcome! I'm **AgriDeepAI**. If you have any questions about your farm, crops, or livestock, I'm here to help.`;
   if (isGoodbye) return `Goodbye! Come back anytime you need help with agriculture or livestock. Take care! 🌱`;
   if (isHowAreYou) return `Hello! I'm doing well, thanks for asking. I'm **AgriDeepAI** — how can I help you with your crops, livestock, soil, or any other farming question today?`;
@@ -1457,14 +1457,39 @@ app.post('/api/auth/google/exchange', async (req, res) => {
 
     // ---- Round 1: exchange the PKCE code server-side (no session is handed out before the 2FA check) ----
     if (!code || !codeVerifier) return res.status(400).json({ error: 'Missing Google sign-in data. Please try again.' });
-    const probe = makeProbeClient(codeVerifier);
-    const { data: ex, error: exErr } = await probe.auth.exchangeCodeForSession(String(code));
-    if (exErr || !ex?.session || !ex?.user) {
-      log(`[GOOGLE] exchange failed: ${exErr?.message || 'no session returned'}`, 'warn');
-      return res.status(400).json({ error: 'Google sign-in failed or expired. Please try again.' });
+    if (!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY) {
+      log('[GOOGLE] SUPABASE_URL / SUPABASE_ANON_KEY missing', 'error');
+      return res.status(500).json({ error: 'Google sign-in is not configured on the server.' });
+    }
+    // Exchange the PKCE code straight against Supabase's token endpoint. Doing it through the SDK
+    // means the verifier has to be planted in the SDK's private storage under a key whose name
+    // changes between supabase-js releases - the usual reason a server-side exchange fails.
+    let ex = null;
+    let exErrMsg = '';
+    try {
+      const baseUrl = String(process.env.SUPABASE_URL).replace(/\/+$/, '');
+      const anonKey = process.env.SUPABASE_ANON_KEY;
+      const tokenRes = await axios.post(baseUrl + '/auth/v1/token?grant_type=pkce', {
+        auth_code: String(code),
+        code_verifier: String(codeVerifier).split('/')[0],
+      }, {
+        headers: { 'Content-Type': 'application/json', apikey: anonKey, Authorization: 'Bearer ' + anonKey },
+        timeout: 20000,
+        validateStatus: () => true,
+      });
+      const body = tokenRes.data || {};
+      if (tokenRes.status >= 400 || !body.access_token || !body.user) {
+        exErrMsg = 'HTTP ' + tokenRes.status + ' ' + (body.error_description || body.error || body.error_code || body.msg || 'no session returned');
+      } else {
+        ex = body;
+      }
+    } catch (netErr) { exErrMsg = netErr.message; }
+    if (!ex) {
+      log('[GOOGLE] exchange failed: ' + (exErrMsg || 'no session returned'), 'warn');
+      return res.status(400).json({ error: 'Google sign-in failed: ' + String(exErrMsg || 'no session returned').slice(0, 200) });
     }
     const gUser = ex.user;
-    const gSession = ex.session;
+    const gSession = { access_token: ex.access_token, refresh_token: ex.refresh_token };
 
     await ensureProfileRow(gUser);
     const { data: profile, error: profErr } = await supabase.from('profiles').select('two_factor_enabled').eq('id', gUser.id).maybeSingle();
@@ -1817,8 +1842,7 @@ app.delete('/api/auth/sessions/all', authenticate, async (req, res) => {
 });
 
 app.delete('/api/auth/sessions/current', authenticate, async (req, res) => {
-  try {
-    const ua = getRequestUa(req);
+  try {    const ua = getRequestUa(req);
     const ip = getRequestIp(req);
     const clientId = getClientId(req);
     const { data: sessions } = await supabase.from('sessions').select('*').eq('user_id', req.user.id);
@@ -2384,4 +2408,5 @@ app.listen(PORT, () => {
   log(`JWT_SECRET: ${process.env.JWT_SECRET ? 'set' : 'DEFAULT — set JWT_SECRET in env!'}`, process.env.JWT_SECRET ? 'info' : 'warn');
   log(`Session Timeout: ${SESSION_MAX_AGE_DAYS} days`, 'info');
   log(`Google sign-in: ${GOOGLE_OAUTH_ENABLED ? 'enabled' : 'disabled (set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET)'}`, 'info');
+  if (GOOGLE_OAUTH_ENABLED) log(`Google redirect URL to allowlist in Supabase: ${process.env.FRONTEND_URL || '(set FRONTEND_URL in .env)'}`, 'info');
 });
