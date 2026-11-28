@@ -118,6 +118,35 @@ function attachCountdown(btn, seconds = CODE_RESEND_SECONDS) {
   }, 1000);
 }
 
+// Shows what an account action is doing right now, then puts the button back.
+function btnBusy(btn, label) {
+  if (!btn) return;
+  if (btn.dataset.idleHtml === undefined) btn.dataset.idleHtml = btn.innerHTML;
+  btn.disabled = true;
+  btn.classList.add('is-busy');
+  if (label) btn.textContent = label;
+}
+
+function btnIdle(btn, label) {
+  if (!btn) return;
+  btn.disabled = false;
+  btn.classList.remove('is-busy');
+  if (label) { btn.textContent = label; return; }
+  const original = btn.dataset.idleHtml;
+  if (original !== undefined) {
+    btn.innerHTML = original;
+    if (original.indexOf('data-lucide') !== -1) window.refreshIcons();
+  }
+}
+
+function btnDone(btn, label, delay = 1200) {
+  if (!btn) return;
+  btn.disabled = true;
+  btn.classList.remove('is-busy');
+  if (label) btn.textContent = label;
+  setTimeout(() => btnIdle(btn), delay);
+}
+
 function openLightbox(src, isImage = true) {
   const overlay = document.createElement('div');
   overlay.className = 'lightbox-overlay';
@@ -446,27 +475,34 @@ async function startGoogleSignIn() {
     });
     if (error) throw error;
   } catch (e) {
+    log(`Google sign-in start failed: ${e.message}`, 'error');
     showToast(e.message || 'Google sign-in failed', true);
   }
 }
 
 function readGoogleCodeVerifier() {
   let found = null;
-  const keys = [];
+  const entries = [];
+  const stores = [];
+  try { stores.push(window.localStorage); } catch (e) {}
+  try { stores.push(window.sessionStorage); } catch (e) {}
   try {
-    for (let i = 0; i < window.localStorage.length; i++) {
-      const k = window.localStorage.key(i);
-      if (k && k.includes('code-verifier')) keys.push(k);
+    for (const store of stores) {
+      for (let i = 0; i < store.length; i++) {
+        const k = store.key(i);
+        if (k && k.includes('code-verifier')) entries.push({ store, k });
+      }
     }
-    for (const k of keys) {
-      let v = window.localStorage.getItem(k);
+    for (const entry of entries) {
+      let v = entry.store.getItem(entry.k);
       if (!v) continue;
       try { const parsed = JSON.parse(v); if (typeof parsed === 'string') v = parsed; } catch (e) {}
-      v = String(v).split('/')[0];
+      v = String(v).trim();
       if (v && !found) found = v;
     }
-    keys.forEach(k => { try { window.localStorage.removeItem(k); } catch (e) {} });
+    entries.forEach(entry => { try { entry.store.removeItem(entry.k); } catch (e) {} });
   } catch (e) { log(`readGoogleCodeVerifier error: ${e.message}`, 'warn'); }
+  if (!found) log('No PKCE code verifier found in browser storage', 'warn');
   return found;
 }
 
@@ -493,7 +529,7 @@ function renderGoogle2faForm(twoFactorToken) {
   const submit = async () => {
     const c = input.value.trim();
     if (!c) { errDiv.textContent = 'Enter 2FA code'; errDiv.style.display = 'block'; return; }
-    errDiv.style.display = 'none'; btn.disabled = true;
+    errDiv.style.display = 'none'; btnBusy(btn, 'Verifying 2FA…');
     try {
       const r = await fetch('/api/auth/google/exchange', {
         method: 'POST',
@@ -504,7 +540,7 @@ function renderGoogle2faForm(twoFactorToken) {
       if (!r.ok) throw new Error(d.error || 'Invalid 2FA code');
       await completeGoogleSignIn(d);
     } catch (e) { errDiv.textContent = e.message; errDiv.style.display = 'block'; }
-    finally { btn.disabled = false; }
+    finally { btnIdle(btn); }
   };
   btn.onclick = submit;
   input.onkeydown = (e) => { if (e.key === 'Enter') submit(); };
@@ -516,15 +552,16 @@ async function handleGoogleRedirect() {
   if (state.isShareView) return false;
   const params = new URLSearchParams(window.location.search);
   const code = params.get('code');
-  const oauthError = params.get('error') && params.get('error_description');
-  if (!code && !oauthError) return false;
+  const errorCode = params.get('error');
+  const errorText = params.get('error_description') || errorCode;
+  if (!code && !errorCode) return false;
 
   const cleanUrl = window.location.pathname + window.location.hash;
-  const errorText = params.get('error_description');
   try { window.history.replaceState({}, document.title, cleanUrl); } catch (e) {}
+  if (errorCode) log(`Google redirect returned error: ${errorText}`, 'error');
 
   if (!code) {
-    showToast('Google sign-in was cancelled or failed: ' + errorText, true);
+    showToast('Google sign-in was cancelled or failed: ' + (errorText || 'unknown error'), true);
     return false;
   }
   const codeVerifier = readGoogleCodeVerifier();
@@ -540,11 +577,12 @@ async function handleGoogleRedirect() {
       body: JSON.stringify({ code, codeVerifier }),
     });
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.error || 'Google sign-in failed');
+    if (!r.ok) throw new Error(data.error || `Google sign-in failed (${r.status})`);
     if (data.requires2fa) { renderGoogle2faForm(data.twoFactorToken); return true; }
     await completeGoogleSignIn(data);
     return true;
   } catch (e) {
+    log(`Google code exchange failed: ${e.message}`, 'error');
     showToast(e.message || 'Google sign-in failed', true);
     openAuthModal('login');
     return false;
@@ -672,7 +710,6 @@ function rebuildVersions() {
     msg.content = versions[curIdx] || '';
   });
 }
-
 function renderChatList() {
   chatList.innerHTML = '';
   const pinned = state.chats.filter(c => c.pinned);
@@ -1685,7 +1722,12 @@ function renderAuthForm(mode) {
   if (!isLogin) document.getElementById('authConfirmPasswordWrapper').appendChild(createPasswordField('authConfirmPassword', 'Confirm password'));
   window.refreshIcons();
   const googleBtn = document.getElementById('googleSignInBtn');
-  if (googleBtn) googleBtn.addEventListener('click', startGoogleSignIn);
+  if (googleBtn) googleBtn.addEventListener('click', async () => {
+    btnBusy(googleBtn, 'Connecting to Google…');
+    try { await startGoogleSignIn(); }
+    catch (e) { log(`Google start error: ${e.message}`, 'error'); }
+    finally { if (document.body.contains(googleBtn)) btnIdle(googleBtn); }
+  });
 
   const submitBtn = document.getElementById('authSubmitBtn');
   const toggleLink = document.getElementById('authToggle');
@@ -1760,7 +1802,7 @@ function renderAuthForm(mode) {
       if (password !== confirm) { errDiv.textContent = 'Passwords do not match'; errDiv.style.display = 'block'; return; }
       if (!pwIsStrong(password)) { errDiv.textContent = 'Password must be 8+ chars with letters and numbers'; errDiv.style.display = 'block'; return; }
       const fullName = document.getElementById('authFullName')?.value.trim() || email.split('@')[0];
-      errDiv.style.display = 'none'; statDiv.textContent = 'Sending code...'; statDiv.style.display = 'block'; submitBtn.disabled = true;
+      errDiv.style.display = 'none'; statDiv.textContent = 'Sending code...'; statDiv.style.display = 'block'; btnBusy(submitBtn, 'Sending code…');
       try {
         const res = await fetch('/api/auth/signup', {
           method: 'POST',
@@ -1774,10 +1816,11 @@ function renderAuthForm(mode) {
         const resendBtn = document.getElementById('resendVerifyBtn');
         wireResend(resendBtn, '/api/auth/resend-verification', () => state.pendingAuth, t => state.pendingAuth = t);
         
-        document.getElementById('verifyBtn').onclick = async () => {
+        document.getElementById('verifyBtn').onclick = async (ev) => {
+          const verifyBtnEl = ev.currentTarget;
           const code = document.getElementById('verifyCode').value.trim();
           if (!code) { errDiv.textContent = 'Enter the code'; errDiv.style.display = 'block'; return; }
-          statDiv.textContent = 'Verifying...';
+          statDiv.textContent = 'Verifying...'; btnBusy(verifyBtnEl, 'Verifying code…');
           try {
             const cr = await fetch('/api/auth/confirm-signup', {
               method: 'POST',
@@ -1801,14 +1844,14 @@ function renderAuthForm(mode) {
             if (pwField) pwField.focus();
             // -------------------------------------------------------------------
 
-          } catch (e) { errDiv.textContent = e.message; errDiv.style.display = 'block'; statDiv.style.display = 'none'; }
+          } catch (e) { errDiv.textContent = e.message; errDiv.style.display = 'block'; statDiv.style.display = 'none'; btnIdle(verifyBtnEl); }
         };
       } catch (e) { errDiv.textContent = e.message; errDiv.style.display = 'block'; statDiv.style.display = 'none'; }
-      finally { submitBtn.disabled = false; }
+      finally { btnIdle(submitBtn); }
     } else {
       const email = emailInput.value.trim(), password = pwInput.value;
       if (!email || !password) { errDiv.textContent = 'Email and password required'; errDiv.style.display = 'block'; return; }
-      errDiv.style.display = 'none'; statDiv.textContent = 'Checking password...'; statDiv.style.display = 'block'; submitBtn.disabled = true;
+      errDiv.style.display = 'none'; statDiv.textContent = 'Checking password...'; statDiv.style.display = 'block'; btnBusy(submitBtn, 'Signing in…');
       try {
         const res = await fetch('/api/auth/login', {
           method: 'POST',
@@ -1821,10 +1864,11 @@ function renderAuthForm(mode) {
         document.getElementById('verifySection').style.display = 'block';
         const resendBtn = document.getElementById('resendVerifyBtn');
         wireResend(resendBtn, '/api/auth/resend-login-code', () => state.pendingAuth, t => state.pendingAuth = t);
-        document.getElementById('verifyBtn').onclick = async () => {
+        document.getElementById('verifyBtn').onclick = async (ev) => {
+          const verifyBtnEl = ev.currentTarget;
           const code = document.getElementById('verifyCode').value.trim();
           if (!code) { errDiv.textContent = 'Enter code'; errDiv.style.display = 'block'; return; }
-          statDiv.textContent = 'Verifying...';
+          statDiv.textContent = 'Verifying...'; btnBusy(verifyBtnEl, 'Verifying code…');
           try {
             const vr = await fetch('/api/auth/verify-login', {
               method: 'POST',
@@ -1837,9 +1881,11 @@ function renderAuthForm(mode) {
               document.getElementById('verifySection').style.display = 'none';
               document.getElementById('twofaSection').style.display = 'block';
               statDiv.textContent = 'Email verified. Enter your 2FA code.';
-              document.getElementById('twofaBtn').onclick = async () => {
+              document.getElementById('twofaBtn').onclick = async (ev) => {
                 const c2 = document.getElementById('twofaCode').value.trim();
                 if (!c2) { errDiv.textContent = 'Enter 2FA code'; errDiv.style.display = 'block'; return; }
+                const twofaLoginBtn = ev.currentTarget;
+                btnBusy(twofaLoginBtn, 'Verifying 2FA…');
                 try {
                   const t2 = await fetch('/api/auth/2fa/validate-login', {
                     method: 'POST',
@@ -1852,7 +1898,7 @@ function renderAuthForm(mode) {
                   state.lastSessionCheck = Date.now();
                   updateAuthUI(); closeAuthModal(); showToast('Signed in!');
                   await loadCloudConversations();
-                } catch (e) { errDiv.textContent = e.message; errDiv.style.display = 'block'; }
+                } catch (e) { errDiv.textContent = e.message; errDiv.style.display = 'block'; btnIdle(twofaLoginBtn); }
               };
               return;
             }
@@ -1861,10 +1907,10 @@ function renderAuthForm(mode) {
             state.lastSessionCheck = Date.now();
             updateAuthUI(); closeAuthModal(); showToast('Signed in!');
             await loadCloudConversations();
-          } catch (e) { errDiv.textContent = e.message; errDiv.style.display = 'block'; statDiv.style.display = 'none'; }
+          } catch (e) { errDiv.textContent = e.message; errDiv.style.display = 'block'; statDiv.style.display = 'none'; btnIdle(verifyBtnEl); }
         };
       } catch (e) { errDiv.textContent = e.message; errDiv.style.display = 'block'; statDiv.style.display = 'none'; }
-      finally { submitBtn.disabled = false; }
+      finally { btnIdle(submitBtn); }
     }
   };
 }
@@ -1909,7 +1955,7 @@ function renderForgotPasswordForm(step) {
       if (!EMAIL_RE.test(email) || email.includes('..')) { errDiv.textContent = 'Please enter a valid email address'; errDiv.style.display = 'block'; return; }
 
       statDiv.textContent = 'Checking email...'; statDiv.style.display = 'block';
-      sendBtn.disabled = true;
+      btnBusy(sendBtn, 'Sending code…');
       try {
         const res = await fetch('/api/auth/forgot-password-request', {
           method: 'POST',
@@ -1928,7 +1974,7 @@ function renderForgotPasswordForm(step) {
       } catch (e) {
         errDiv.textContent = e.message; errDiv.style.display = 'block';
         statDiv.style.display = 'none';
-        sendBtn.disabled = false;
+        btnIdle(sendBtn);
       }
     };
   }
@@ -1985,7 +2031,7 @@ function renderForgotPasswordForm(step) {
       const code = codeInput.value.trim();
       errDiv.style.display = 'none';
       if (!code || code.length < 6) { errDiv.textContent = 'Enter the 6-digit code'; errDiv.style.display = 'block'; return; }
-      verifyBtn.disabled = true;
+      btnBusy(verifyBtn, 'Verifying code…');
       try {
         const vr = await fetch('/api/auth/forgot-password-verify-code', {
           method: 'POST',
@@ -1998,7 +2044,7 @@ function renderForgotPasswordForm(step) {
         renderForgotPasswordForm('password');
       } catch (e) {
         errDiv.textContent = e.message; errDiv.style.display = 'block';
-        verifyBtn.disabled = false;
+        btnIdle(verifyBtn);
       }
     };
   }
@@ -2048,7 +2094,7 @@ function renderForgotPasswordForm(step) {
       errDiv.style.display = 'none';
       if (!pwIsStrong(newPassword)) { errDiv.textContent = 'Password must be 8+ chars with letters and numbers'; errDiv.style.display = 'block'; return; }
       if (newPassword !== confirm) { errDiv.textContent = 'Passwords do not match'; errDiv.style.display = 'block'; return; }
-      resetBtn.disabled = true; resetBtn.textContent = 'Resetting...';
+      btnBusy(resetBtn, 'Resetting password…');
       try {
         const rr = await fetch('/api/auth/reset-password', {
           method: 'POST',
@@ -2062,7 +2108,7 @@ function renderForgotPasswordForm(step) {
         renderAuthForm('login');
       } catch (e) {
         errDiv.textContent = e.message; errDiv.style.display = 'block';
-        resetBtn.disabled = false; resetBtn.textContent = 'Reset Password';
+        btnIdle(resetBtn);
       }
     };
   }
@@ -2102,7 +2148,9 @@ async function openAccountModal() {
 
     if (id === 'logout') {
       content.innerHTML = `<div style="display:flex;flex-direction:column;gap:1rem;"><h2>Log out</h2><p>Are you sure?</p><button class="btn-primary" id="loConfirm" style="background:var(--danger);">Log out</button><button class="btn-primary" id="loCancel" style="background:transparent;border:1px solid var(--border);color:var(--text);">Cancel</button></div>`;
-      content.querySelector('#loConfirm').onclick = async () => {
+      content.querySelector('#loConfirm').onclick = async (ev) => {
+        const loBtn = ev.currentTarget;
+        btnBusy(loBtn, 'Logging out…');
         try { await apiFetch('/api/auth/sessions/current', { method: 'DELETE' }).catch(() => {}); } catch (e) {}
         await state.supabase.auth.signOut();
         state.lastSessionCheck = 0;
@@ -2226,13 +2274,15 @@ async function openAccountModal() {
       document.getElementById('newPw').addEventListener('input', updatePwLive);
 
       let emailPendingToken = null;
-      document.getElementById('changeEmailBtn').onclick = async () => {
+      document.getElementById('changeEmailBtn').onclick = async (ev) => {
+        const emailBtn = ev.currentTarget;
         const newEmail = document.getElementById('newEmail').value.trim().toLowerCase();
         const EMAIL_RE = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
         const currentEmail = (state.currentUser.email || '').toLowerCase();
         if (!newEmail) { showToast('Please enter the new email address', true); return; }
         if (!EMAIL_RE.test(newEmail) || newEmail.includes('..')) { showToast('Please enter a valid email address', true); return; }
         if (newEmail === currentEmail) { showToast('New email must be different from your current email', true); return; }
+        btnBusy(emailBtn, 'Sending code…');
         try {
           const res = await apiFetch('/api/auth/send-verification-code', { method: 'POST', body: JSON.stringify({ action: 'change-email', newEmail }) });
           const data = await res.json();
@@ -2252,35 +2302,44 @@ async function openAccountModal() {
               attachCountdown(resendBtn);
             } catch (e) { showToast(e.message, true); resendBtn.disabled = false; resendBtn.textContent = 'Resend code'; if (resendBtn._cdInterval) { clearInterval(resendBtn._cdInterval); resendBtn._cdInterval = null; } }
           };
-          document.getElementById('emailVerifyBtn').onclick = async () => {
+          document.getElementById('emailVerifyBtn').onclick = async (ev) => {
+            const btn = ev.currentTarget;
             const code = document.getElementById('emailCode').value.trim();
             if (!code) { showToast('Enter the code', true); return; }
+            btnBusy(btn, 'Verifying code…');
             try {
               const vr = await apiFetch('/api/auth/verify-code', { method: 'POST', body: JSON.stringify({ pendingToken: emailPendingToken, code, action: 'change-email' }) });
               const vd = await vr.json();
+              btnBusy(btn, 'Changing email…');
               const cr = await apiFetch('/api/auth/change-email', { method: 'POST', body: JSON.stringify({ newEmail, grantedToken: vd.grantedToken }) });
               const cd = await cr.json();
               showToast(`Email changed to ${cd.newEmail || newEmail}.`);
               state.currentUser.email = cd.newEmail || newEmail;
               updateAuthUI();
               close();
-            } catch (e) { showToast(e.message, true); }
+            } catch (e) { showToast(e.message, true); btnIdle(btn); }
           };
         } catch (e) { showToast(e.message, true); }
+        finally { btnIdle(emailBtn); }
       };
 
       let pwPendingToken = null;
-      document.getElementById('changePwBtn').onclick = async () => {
+      document.getElementById('changePwBtn').onclick = async (ev) => {
+        const pwBtn = ev.currentTarget;
         const cur = document.getElementById('curPw').value;
         const np = document.getElementById('newPw').value;
         if ((hasPassword && !cur) || !np) { showToast('Fill both fields', true); return; }
         if (!pwIsStrong(np)) { showToast('New password must be 8+ chars with letters and numbers', true); return; }
         if (np === cur) { showToast('New password must be different from current password', true); return; }
-        if (hasPassword) try {
-          const vres = await apiFetch('/api/auth/verify-current-password', { method: 'POST', body: JSON.stringify({ password: cur }) });
-          const vd = await vres.json();
-          if (!vd.valid) throw new Error('Current password is incorrect');
-        } catch (e) { showToast(e.message || 'Current password is incorrect', true); return; }
+        if (hasPassword) {
+          btnBusy(pwBtn, 'Checking password…');
+          try {
+            const vres = await apiFetch('/api/auth/verify-current-password', { method: 'POST', body: JSON.stringify({ password: cur }) });
+            const vd = await vres.json();
+            if (!vd.valid) throw new Error('Current password is incorrect');
+          } catch (e) { btnIdle(pwBtn); showToast(e.message || 'Current password is incorrect', true); return; }
+        }
+        btnBusy(pwBtn, 'Sending code…');
         try {
           const res = await apiFetch('/api/auth/send-verification-code', { method: 'POST', body: JSON.stringify({ action: 'change-password' }) });
           const data = await res.json();
@@ -2300,23 +2359,29 @@ async function openAccountModal() {
               attachCountdown(resendBtn);
             } catch (e) { showToast(e.message, true); resendBtn.disabled = false; resendBtn.textContent = 'Resend code'; if (resendBtn._cdInterval) { clearInterval(resendBtn._cdInterval); resendBtn._cdInterval = null; } }
           };
-          document.getElementById('pwVerifyBtn').onclick = async () => {
+          document.getElementById('pwVerifyBtn').onclick = async (ev) => {
+            const pwChangeBtn = ev.currentTarget;
             const code = document.getElementById('pwCode').value.trim();
             if (!code) { showToast('Enter code', true); return; }
+            btnBusy(pwChangeBtn, 'Verifying code…');
             try {
               const vr = await apiFetch('/api/auth/verify-code', { method: 'POST', body: JSON.stringify({ pendingToken: pwPendingToken, code, action: 'change-password' }) });
               const vd = await vr.json();
+              btnBusy(pwChangeBtn, 'Changing password…');
               await apiFetch('/api/auth/change-password', { method: 'POST', body: JSON.stringify({ currentPassword: cur, newPassword: np, grantedToken: vd.grantedToken }) });
               showToast('Password changed.'); close();
-            } catch (e) { showToast(e.message, true); }
+            } catch (e) { showToast(e.message, true); btnIdle(pwChangeBtn); }
           };
         } catch (e) { showToast(e.message, true); }
+        finally { btnIdle(pwBtn); }
       };
 
       let delPendingToken = null;
-      document.getElementById('deleteAccountBtn').onclick = async () => {
+      document.getElementById('deleteAccountBtn').onclick = async (ev) => {
+        const delBtn = ev.currentTarget;
         const ok = await showCustomModal('Delete Account', 'This will permanently delete your account and all chats. Continue?', 'Continue', 'Cancel', true);
         if (!ok) return;
+        btnBusy(delBtn, 'Sending code…');
         try {
           const res = await apiFetch('/api/auth/send-verification-code', { method: 'POST', body: JSON.stringify({ action: 'delete-account' }) });
           const data = await res.json();
@@ -2336,39 +2401,53 @@ async function openAccountModal() {
               attachCountdown(resendBtn);
             } catch (e) { showToast(e.message, true); resendBtn.disabled = false; resendBtn.textContent = 'Resend code'; if (resendBtn._cdInterval) { clearInterval(resendBtn._cdInterval); resendBtn._cdInterval = null; } }
           };
-          document.getElementById('deleteVerifyBtn').onclick = async () => {
+          document.getElementById('deleteVerifyBtn').onclick = async (ev) => {
+            const delConfirmBtn = ev.currentTarget;
             const code = document.getElementById('deleteCode').value.trim();
             if (!code) { showToast('Enter code', true); return; }
+            btnBusy(delConfirmBtn, 'Verifying code…');
             try {
               const vr = await apiFetch('/api/auth/verify-code', { method: 'POST', body: JSON.stringify({ pendingToken: delPendingToken, code, action: 'delete-account' }) });
               const vd = await vr.json();
+              btnBusy(delConfirmBtn, 'Deleting account…');
               await apiFetch('/api/auth/delete-account', { method: 'POST', body: JSON.stringify({ grantedToken: vd.grantedToken }) });
               showToast('Account deleted.');
               await state.supabase.auth.signOut();
               close();
-            } catch (e) { showToast(e.message, true); }
+            } catch (e) { showToast(e.message, true); btnIdle(delConfirmBtn); }
           };
         } catch (e) { showToast(e.message, true); }
+        finally { btnIdle(delBtn); }
       };
     }
 
     if (id === 'security') {
-      document.getElementById('en2fa')?.addEventListener('click', async () => {
+      document.getElementById('en2fa')?.addEventListener('click', async (ev) => {
+        const setupBtn = ev.currentTarget;
+        btnBusy(setupBtn, 'Preparing 2FA…');
         try {
           const res = await apiFetch('/api/auth/2fa/enable', { method: 'POST' });
           const d = await res.json();
           document.getElementById('qrCode').innerHTML = `<img src="${d.qrCodeDataUrl}" class="qr-code" />`;
           document.getElementById('manualSecret').textContent = d.secret;
-          document.getElementById('copySecretBtn').onclick = () => { navigator.clipboard.writeText(d.secret).then(() => showToast('Secret copied!')); };
-          document.getElementById('twofaSetup').style.display = 'block';
-          document.getElementById('verify2faBtn').onclick = async () => {
-            const code = document.getElementById('twofaCodeIn').value.trim();
-            try { await apiFetch('/api/auth/2fa/verify', { method: 'POST', body: JSON.stringify({ code }) }); showToast('2FA enabled.'); close(); openAccountModal(); } catch (e) { showToast(e.message, true); }
+          document.getElementById('copySecretBtn').onclick = (ev) => {
+            const secretBtn = ev.currentTarget;
+            navigator.clipboard.writeText(d.secret).then(() => { showToast('Secret copied!'); btnDone(secretBtn, 'Copied!', 1500); }).catch(() => {});
           };
-        } catch (e) { showToast(e.message, true); }
+          document.getElementById('twofaSetup').style.display = 'block';
+          document.getElementById('verify2faBtn').onclick = async (ev) => {
+            const code = document.getElementById('twofaCodeIn').value.trim();
+            const twofaVerifyBtn = ev.currentTarget;
+            btnBusy(twofaVerifyBtn, 'Verifying code…');
+            try { await apiFetch('/api/auth/2fa/verify', { method: 'POST', body: JSON.stringify({ code }) }); showToast('2FA enabled.'); close(); openAccountModal(); } catch (e) { showToast(e.message, true); btnIdle(twofaVerifyBtn); }
+          };
+          btnDone(setupBtn, 'Scan the QR code');
+        } catch (e) { showToast(e.message, true); btnIdle(setupBtn); }
       });
-      document.getElementById('dis2fa')?.addEventListener('click', async () => {
-        try { await apiFetch('/api/auth/2fa/disable', { method: 'POST' }); showToast('2FA disabled.'); close(); openAccountModal(); } catch (e) { showToast(e.message, true); }
+      document.getElementById('dis2fa')?.addEventListener('click', async (ev) => {
+        const dis2faBtn = ev.currentTarget;
+        btnBusy(dis2faBtn, 'Disabling 2FA…');
+        try { await apiFetch('/api/auth/2fa/disable', { method: 'POST' }); showToast('2FA disabled.'); close(); openAccountModal(); } catch (e) { showToast(e.message, true); btnIdle(dis2faBtn); }
       });
     }
 
